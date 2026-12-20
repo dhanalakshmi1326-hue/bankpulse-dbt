@@ -1,0 +1,240 @@
+name: Snowflake dbt CI
+
+on:
+  pull_request:
+    branches: [dev, main]          # add qa / uat here when you add those environments
+    types: [opened, synchronize, reopened]
+
+# one CI run per PR at a time (queue, don't cancel: a cancelled run could leave half-built schemas)
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest         # your pattern: [RHEL8] (self-hosted, inside the bank network)
+    timeout-minutes: 45
+
+    env:
+      DBT_TARGET: ci
+      DBT_VERSION: "1.10.15"       # dbt version used by the Snowflake-hosted dbt project
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      # CI always connects as the dev service user. With one Snowflake account there is no separate
+      # QA/PROD account to test against; in a bank you would map github.base_ref -> connection here.
+      SNOW_CONN: dev
+
+    steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for the helper scripts)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install helper dependency
+        run: pip install --quiet pyyaml
+
+      # --------------------------------------------------
+      # Resolve database / schema from dbt_project.yml + profiles.yml
+      # --------------------------------------------------
+      - name: Resolve database and schema from dbt project
+        run: python .github/scripts/resolve_dbt_env.py ci
+
+      # --------------------------------------------------
+      # Install Snowflake CLI
+      # --------------------------------------------------
+      - name: Install Snowflake CLI
+        uses: snowflakedb/snowflake-cli-action@v2.0
+        with:
+          cli-version: 3.18.0
+
+      # --------------------------------------------------
+      # Configure Snowflake CLI (key lives in RUNNER_TEMP, never in the repo folder)
+      # --------------------------------------------------
+      - name: Configure Snowflake connection
+        shell: bash
+        env:
+          ACCOUNT_DEV: ${{ secrets.SNOWFLAKE_ACCOUNT_DEV }}
+          USER_DEV: ${{ secrets.SNOWFLAKE_USER_DEV }}
+          KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
+          WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+        run: |
+          set -euo pipefail
+
+          ACCOUNT="$ACCOUNT_DEV"; SF_USER="$USER_DEV"; KEY="$KEY_DEV"; ROLE="dbt_role"
+
+          for v in ACCOUNT SF_USER KEY WAREHOUSE; do
+            [ -n "${!v}" ] || { echo "Missing GitHub secret for: $v"; exit 1; }
+          done
+
+          umask 077
+          KEY_PATH="$RUNNER_TEMP/snowflake_key.p8"
+          printf '%s\n' "$KEY" > "$KEY_PATH"
+          echo "SNOWFLAKE_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/.snowflake"
+          cat > "$HOME/.snowflake/config.toml" <<TOML
+          [connections.$SNOW_CONN]
+          account = "$ACCOUNT"
+          user = "$SF_USER"
+          role = "$ROLE"
+          warehouse = "$WAREHOUSE"
+          private_key_path = "$KEY_PATH"
+          authenticator = "SNOWFLAKE_JWT"
+          TOML
+          # PrivateLink accounts also need:  host = "$ACCOUNT.privatelink.snowflakecomputing.com"
+          chmod 600 "$HOME/.snowflake/config.toml"
+
+      # --------------------------------------------------
+      # Verify connection
+      # --------------------------------------------------
+      - name: Verify Snowflake connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow --version
+          snow sql --connection "$SNOW_CONN" --query "
+            SELECT CURRENT_ACCOUNT() AS ACCOUNT_NAME, CURRENT_USER() AS USER_NAME,
+                   CURRENT_ROLE() AS ROLE_NAME, CURRENT_WAREHOUSE() AS WAREHOUSE_NAME;
+          "
+
+      # --------------------------------------------------
+      # Bootstrap METADATA tables in the CI database, then PR schema
+      # --------------------------------------------------
+      - name: Bootstrap METADATA tables
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -e "s/@DB@/${CI_DATABASE}/g" -e "s/@APP@/${APP_NAME}/g" \
+            .github/scripts/metadata_bootstrap.sql > "$RUNNER_TEMP/metadata_bootstrap.sql"
+          snow sql --connection "$SNOW_CONN" --filename "$RUNNER_TEMP/metadata_bootstrap.sql"
+
+      - name: Verify metadata tables
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow sql --connection "$SNOW_CONN" --query "
+            SELECT TABLE_NAME FROM ${CI_DATABASE}.INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA = 'METADATA' ORDER BY TABLE_NAME;
+          "
+
+      - name: Create the PR schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow sql --connection "$SNOW_CONN" --query "CREATE SCHEMA IF NOT EXISTS ${CI_DATABASE}.${CI_SCHEMA};"
+
+      # --------------------------------------------------
+      # Prepare project folder for deployment (no secrets, no git, no docs)
+      # --------------------------------------------------
+      - name: Prepare clean dbt project
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf clean_dbt
+          mkdir -p clean_dbt
+          rsync -av \
+            --exclude '.git' --exclude '.github' --exclude '.venv' --exclude 'venv' \
+            --exclude 'snowcli_pkg' --exclude 'target' --exclude 'logs' --exclude 'dbt_packages' \
+            --exclude '__pycache__' --exclude '*.pyc' --exclude 'sql' --exclude 'README.md' \
+            --exclude '*.p8' --exclude '*.pem' --exclude '*.pub' --exclude '.env' \
+            ./ clean_dbt/
+          test -f clean_dbt/dbt_project.yml
+          test -f clean_dbt/profiles.yml
+
+      # --------------------------------------------------
+      # Point the COPIED ci profile at this PR's schema
+      # --------------------------------------------------
+      - name: Configure copied CI profile
+        shell: bash
+        run: python .github/scripts/prepare_ci_project.py
+
+      # --------------------------------------------------
+      # Verify exactly what will be deployed
+      # --------------------------------------------------
+      - name: Validate CI configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Deployed profiles.yml:";   cat clean_dbt/profiles.yml
+          echo; echo "Deployed vars:";      grep -A6 '^vars:' clean_dbt/dbt_project.yml
+          grep -q "database: ${CI_DATABASE}" clean_dbt/profiles.yml
+          grep -q "schema: ${CI_SCHEMA}" clean_dbt/profiles.yml
+          grep -q "source_database: ${SOURCE_DATABASE}" clean_dbt/dbt_project.yml
+          echo "Files that will be deployed:"; find clean_dbt -type f | sort
+          if find clean_dbt -name '*.p8' -o -name '*.pem' | grep -q .; then
+            echo "A private key file is inside the deploy folder - aborting"; exit 1
+          fi
+
+      # --------------------------------------------------
+      # Deploy Snowflake-hosted dbt project, then compile and build inside Snowflake
+      # --------------------------------------------------
+      - name: Deploy dbt project
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow dbt deploy "${CI_DATABASE}.${CI_SCHEMA}.${CI_PROJECT}" \
+            --source ./clean_dbt \
+            --dbt-version "$DBT_VERSION" \
+            --connection "$SNOW_CONN" \
+            --force
+
+      - name: Compile dbt project
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow sql --connection "$SNOW_CONN" --query "
+            EXECUTE DBT PROJECT ${CI_DATABASE}.${CI_SCHEMA}.${CI_PROJECT}
+            ARGS = 'compile --target ${DBT_TARGET}';
+          "
+
+      - name: Build dbt project (models + tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          snow sql --connection "$SNOW_CONN" --query "
+            EXECUTE DBT PROJECT ${CI_DATABASE}.${CI_SCHEMA}.${CI_PROJECT}
+            ARGS = 'build --target ${DBT_TARGET}';
+          "
+
+      # --------------------------------------------------
+      # Always: show what was created, drop the PR sandbox, delete the key
+      # --------------------------------------------------
+      - name: Show CI objects
+        if: always()
+        shell: bash
+        run: |
+          snow sql --connection "$SNOW_CONN" --query "
+            SELECT TABLE_SCHEMA, TABLE_TYPE, COUNT(*) AS OBJECT_COUNT
+            FROM ${CI_DATABASE}.INFORMATION_SCHEMA.TABLES
+            WHERE TABLE_SCHEMA LIKE '${CI_SCHEMA}%'
+            GROUP BY TABLE_SCHEMA, TABLE_TYPE ORDER BY 1, 2;
+          " || true
+
+      - name: Drop the PR sandbox schemas
+        if: always()
+        shell: bash
+        run: |
+          [ -n "${CI_SCHEMA:-}" ] || exit 0
+          case "$CI_SCHEMA" in
+            CI_PR[0-9]*) ;;
+            *) echo "Refusing to drop unexpected schema: $CI_SCHEMA"; exit 1 ;;
+          esac
+          snow sql --connection "$SNOW_CONN" --query "
+            DROP SCHEMA IF EXISTS ${CI_DATABASE}.${CI_SCHEMA}_STAGING CASCADE;
+            DROP SCHEMA IF EXISTS ${CI_DATABASE}.${CI_SCHEMA}_INTERMEDIATE CASCADE;
+            DROP SCHEMA IF EXISTS ${CI_DATABASE}.${CI_SCHEMA}_MARTS CASCADE;
+            DROP SCHEMA IF EXISTS ${CI_DATABASE}.${CI_SCHEMA} CASCADE;
+          " || echo "Cleanup failed - drop ${CI_SCHEMA}* manually"
+
+      - name: Remove credentials from the runner
+        if: always()
+        shell: bash
+        run: rm -f "${SNOWFLAKE_KEY_PATH:-/nonexistent}" "$HOME/.snowflake/config.toml"

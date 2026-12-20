@@ -1,0 +1,88 @@
+version: 2
+
+models:
+  - name: stg_branches
+    description: "Branch reference data, cleaned."
+    columns:
+      - name: branch_id
+        tests: [unique, not_null]
+
+  - name: stg_customers
+    description: "Customer master, one row per customer per daily snapshot."
+    columns:
+      - name: customer_snapshot_key
+        tests: [unique, not_null]
+      - name: customer_id
+        tests: [not_null]
+      - name: segment
+        tests:
+          - accepted_values:
+              values: ['RETAIL', 'PREMIUM', 'SME', 'SENIOR']
+      - name: kyc_status
+        tests:
+          - accepted_values:
+              values: ['VERIFIED', 'PENDING', 'EXPIRED']
+      - name: email
+        description: "Known issue: ~3% missing at source."
+        tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: branch_id
+        tests:
+          - relationships:
+              to: ref('stg_branches')
+              field: branch_id
+
+  - name: stg_accounts
+    description: "Accounts with balances, one row per account per daily snapshot."
+    columns:
+      - name: account_snapshot_key
+        tests: [unique, not_null]
+      - name: account_type
+        tests:
+          - accepted_values:
+              values: ['SAVINGS', 'CURRENT', 'SALARY']
+      - name: status
+        tests:
+          - accepted_values:
+              values: ['ACTIVE', 'DORMANT', 'CLOSED']
+
+  - name: stg_transactions
+    description: "Transactions, deduplicated on txn_id."
+    columns:
+      - name: txn_id
+        tests: [unique, not_null]
+      - name: account_id
+        description: "Known issue: a few orphan account ids exist at source."
+        tests:
+          - relationships:
+              to: ref('stg_accounts')
+              field: account_id
+              config:
+                severity: warn
+      - name: txn_type
+        tests:
+          - accepted_values:
+              values: ['DEBIT', 'CREDIT']
+      - name: status
+        tests:
+          - accepted_values:
+              values: ['SUCCESS', 'FAILED', 'PENDING']
+      - name: is_amount_valid
+        description: "False when amount is null or not positive."
+        tests:
+          - accepted_values:
+              values: [true]
+              config:
+                severity: warn
+
+  - name: stg_loans
+    description: "Loan accounts, one row per loan per daily snapshot."
+    columns:
+      - name: loan_snapshot_key
+        tests: [unique, not_null]
+      - name: loan_type
+        tests:
+          - accepted_values:
+              values: ['HOME', 'PERSONAL', 'AUTO']

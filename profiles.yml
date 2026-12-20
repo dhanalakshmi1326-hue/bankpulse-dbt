@@ -1,0 +1,14 @@
+# For dbt Projects on Snowflake: account/user are not used (the project runs
+# as the current Snowflake account and user), but the keys must exist.
+bankpulse_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: snowflake
+      account: 'QDNEKVB-WG51645'
+      user: 'GITHUB_SVC_DEV'
+      role: DP_DW_IT_TRANSFORMER
+      warehouse: TRANSFORMER_WH
+      database: bankpulse_dev
+      schema: staging
+      threads: 4

@@ -1,0 +1,16 @@
+version: 2
+
+sources:
+  - name: silver
+    description: "Raw bank extracts loaded as-is (all VARCHAR) with audit columns."
+    database: bankpulse_dev
+    schema: silver
+    loaded_at_field: _loaded_at
+    freshness:
+      warn_after: {count: 36, period: hour}
+    tables:
+      - name: branches
+      - name: customers
+      - name: accounts
+      - name: transactions
+      - name: loans

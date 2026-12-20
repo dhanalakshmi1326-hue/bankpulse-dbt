@@ -1,0 +1,195 @@
+name: Snowflake dbt Continuous Deployment
+
+on:
+  push:
+    branches: [dev, main]          # add qa / uat when you add those environments
+  workflow_dispatch: {}
+
+# only least privilege is needed: we read the repo, nothing else
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest         # your pattern: [RHEL8] (self-hosted, inside the bank network)
+    timeout-minutes: 60
+
+    # one deployment per branch at a time. NEVER cancel a deployment half-way.
+    concurrency:
+      group: cd-deploy-${{ github.ref_name }}
+      cancel-in-progress: false
+
+    env:
+      DBT_VERSION: "1.10.15"
+      # Practice setup has no scheduler, so build right after deploy.
+      # In the bank pattern: set to "false" and let Autosys / a Snowflake task execute the project.
+      RUN_AFTER_DEPLOY: "true"
+
+    steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for the helper scripts)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install helper dependency
+        run: pip install --quiet pyyaml
+
+      # --------------------------------------------------
+      # Install Snowflake CLI (same version as CI)
+      # --------------------------------------------------
+      - name: Install Snowflake CLI
+        uses: snowflakedb/snowflake-cli-action@v2.0
+        with:
+          cli-version: 3.18.0
+
+      # --------------------------------------------------
+      # Resolve environment from the branch (GITHUB_REF_NAME is read as a variable, not pasted into the script)
+      # --------------------------------------------------
+      - name: Resolve Snowflake environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in
+            dev)  echo "SNOW_CONN=dev"  >> "$GITHUB_ENV"; echo "DBT_TARGET=dev"  >> "$GITHUB_ENV" ;;
+            # qa)   echo "SNOW_CONN=qa"   >> "$GITHUB_ENV"; echo "DBT_TARGET=qa"   >> "$GITHUB_ENV" ;;
+            # uat)  echo "SNOW_CONN=uat"  >> "$GITHUB_ENV"; echo "DBT_TARGET=uat"  >> "$GITHUB_ENV" ;;
+            main) echo "SNOW_CONN=prod" >> "$GITHUB_ENV"; echo "DBT_TARGET=prod" >> "$GITHUB_ENV" ;;
+            *)    echo "Unsupported branch: $GITHUB_REF_NAME"; exit 1 ;;
+          esac
+
+      # --------------------------------------------------
+      # Resolve database, schema and project name
+      # --------------------------------------------------
+      - name: Resolve database, schema and project name
+        run: python .github/scripts/resolve_dbt_env.py cd
+
+      - name: Validate resolved values
+        run: |
+          echo "SNOW_CONN=${SNOW_CONN}"
+          echo "DBT_TARGET=${DBT_TARGET}"
+          echo "DBT_DATABASE=${DBT_DATABASE}"
+          echo "DBT_SCHEMA=${DBT_SCHEMA}"
+          echo "CD_PROJECT=${CD_PROJECT}"
+          echo "APP_NAME=${APP_NAME}"
+
+      # --------------------------------------------------
+      # Configure Snowflake (key lives in RUNNER_TEMP, never in the repo folder)
+      # --------------------------------------------------
+      - name: Configure Snowflake
+        shell: bash
+        env:
+          ACCOUNT_DEV: ${{ secrets.SNOWFLAKE_ACCOUNT_DEV }}
+          USER_DEV: ${{ secrets.SNOWFLAKE_USER_DEV }}
+          KEY_DEV: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_DEV }}
+          ACCOUNT_PROD: ${{ secrets.SNOWFLAKE_ACCOUNT_PROD }}
+          USER_PROD: ${{ secrets.SNOWFLAKE_USER_PROD }}
+          KEY_PROD: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PROD }}
+          WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+        run: |
+          set -euo pipefail
+
+          case "$SNOW_CONN" in
+            dev)  ACCOUNT="$ACCOUNT_DEV";  SF_USER="$USER_DEV";  KEY="$KEY_DEV";  ROLE="dbt_role" ;;
+            prod) ACCOUNT="$ACCOUNT_PROD"; SF_USER="$USER_PROD"; KEY="$KEY_PROD"; ROLE="dbt_prod_role" ;;
+            *)    echo "Unknown Snowflake connection: $SNOW_CONN"; exit 1 ;;
+          esac
+
+          for v in ACCOUNT SF_USER KEY WAREHOUSE; do
+            [ -n "${!v}" ] || { echo "Missing GitHub secret for $SNOW_CONN: $v"; exit 1; }
+          done
+
+          umask 077
+          KEY_PATH="$RUNNER_TEMP/snowflake_key.p8"
+          printf '%s\n' "$KEY" > "$KEY_PATH"
+          echo "SNOWFLAKE_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/.snowflake"
+          cat > "$HOME/.snowflake/config.toml" <<TOML
+          [connections.$SNOW_CONN]
+          account = "$ACCOUNT"
+          user = "$SF_USER"
+          role = "$ROLE"
+          warehouse = "$WAREHOUSE"
+          private_key_path = "$KEY_PATH"
+          authenticator = "SNOWFLAKE_JWT"
+          TOML
+          # PrivateLink accounts also need:  host = "$ACCOUNT.privatelink.snowflakecomputing.com"
+          chmod 600 "$HOME/.snowflake/config.toml"
+
+      # --------------------------------------------------
+      # Verify connection
+      # --------------------------------------------------
+      - name: Verify Snowflake connection
+        run: |
+          snow --version
+          snow sql -c "$SNOW_CONN" -q "SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE();"
+
+      # --------------------------------------------------
+      # Bootstrap METADATA tables + deployment schema
+      # --------------------------------------------------
+      - name: Bootstrap METADATA tables
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -e "s/@DB@/${DBT_DATABASE}/g" -e "s/@APP@/${APP_NAME}/g" \
+            .github/scripts/metadata_bootstrap.sql > "$RUNNER_TEMP/metadata_bootstrap.sql"
+          snow sql -c "$SNOW_CONN" --filename "$RUNNER_TEMP/metadata_bootstrap.sql"
+          snow sql -c "$SNOW_CONN" -q "CREATE SCHEMA IF NOT EXISTS ${DBT_DATABASE}.${DBT_SCHEMA};"
+
+      # --------------------------------------------------
+      # Prepare clean dbt project (no secrets, no git, no docs)
+      # --------------------------------------------------
+      - name: Prepare clean dbt folder
+        run: |
+          rm -rf clean_dbt
+          mkdir -p clean_dbt
+
+          rsync -av \
+            --exclude 'snowcli_pkg' --exclude 'venv' --exclude '.venv' \
+            --exclude '.git' --exclude '.github' \
+            --exclude '__pycache__' --exclude '*.pyc' \
+            --exclude 'target' --exclude 'logs' --exclude 'dbt_packages' \
+            --exclude 'sql' --exclude 'README.md' \
+            --exclude '*.p8' --exclude '*.pem' --exclude '*.pub' --exclude '.env' \
+            ./ clean_dbt/
+
+          test -f clean_dbt/dbt_project.yml
+          test -f clean_dbt/profiles.yml
+          if find clean_dbt -name '*.p8' -o -name '*.pem' | grep -q .; then
+            echo "A private key file is inside the deploy folder - aborting"; exit 1
+          fi
+
+      # --------------------------------------------------
+      # Deploy dbt project
+      # --------------------------------------------------
+      - name: Deploy dbt project
+        run: |
+          snow dbt deploy "${DBT_DATABASE}"."${DBT_SCHEMA}"."${CD_PROJECT}" \
+            --source ./clean_dbt \
+            --dbt-version "$DBT_VERSION" \
+            --connection "$SNOW_CONN" \
+            --force
+
+      # --------------------------------------------------
+      # Optional: execute right after deploy (practice only)
+      # --------------------------------------------------
+      - name: Build dbt project after deploy
+        if: env.RUN_AFTER_DEPLOY == 'true'
+        run: |
+          snow sql -c "$SNOW_CONN" -q "
+            EXECUTE DBT PROJECT ${DBT_DATABASE}.${DBT_SCHEMA}.${CD_PROJECT}
+            ARGS = 'build --target ${DBT_TARGET}';
+          "
+
+      # --------------------------------------------------
+      # Always: delete credentials from the runner
+      # --------------------------------------------------
+      - name: Remove credentials from the runner
+        if: always()
+        run: rm -f "${SNOWFLAKE_KEY_PATH:-/nonexistent}" "$HOME/.snowflake/config.toml"
