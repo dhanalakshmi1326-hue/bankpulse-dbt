@@ -1,5 +1,6 @@
 name: Snowflake dbt CI
 
+
 on:
   push:
     branches: [dev, main]
