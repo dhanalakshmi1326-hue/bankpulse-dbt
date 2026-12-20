@@ -1,6 +1,9 @@
 name: Snowflake dbt CI
 
 on:
+  push:
+    branches: [dev, main]
+
   pull_request:
     branches: [dev, main]          # add qa / uat here when you add those environments
     types: [opened, synchronize, reopened]
@@ -31,7 +34,7 @@ jobs:
       # Checkout
       # --------------------------------------------------
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python (for the helper scripts)
         uses: actions/setup-python@v5
